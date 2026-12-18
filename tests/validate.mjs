@@ -1,0 +1,11 @@
+import { validate } from '../api/create-issue.js';
+import assert from 'node:assert/strict';
+const base={version:2,client_txn_id:'0123456789abcdef',type:'venta',scope:'normal',fecha:'2026-12-18',metodo_pago:'transferencia',items:[{item:'PALETA-AGUA',cantidad:1,precio:0}]};
+assert.equal(validate(base).items[0].precio,0);
+assert.equal(validate(base).metodo_pago,'transferencia');
+assert.throws(()=>validate({...base,items:[{item:'A',cantidad:1.5,precio:10}]}));
+assert.throws(()=>validate({...base,items:[{item:'A',cantidad:1,precio:-1}]}));
+assert.throws(()=>validate({...base,fecha:'2026-02-30'}));
+assert.throws(()=>validate({...base,type:'ajuste',sku:'A',modo:'set',valor:-1,notas:'Test'}));
+assert.throws(()=>validate({...base,type:'cancelacion',issue_ref:'1',notas:''}));
+console.log('7 API validation assertions passed');

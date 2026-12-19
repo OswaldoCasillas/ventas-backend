@@ -1,225 +1,100 @@
-function toBoolean(value) {
-  if (typeof value === "boolean") return value;
-  if (typeof value === "number") return value === 1;
+import { timingSafeEqual } from "node:crypto";
 
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    return ["true", "1", "yes", "si", "sí", "on"].includes(normalized);
-  }
-
-  return false;
+const TYPES = new Set(["venta","merma","produccion","abasto","ajuste","correccion","cancelacion"]);
+const SCOPES = new Set(["normal","mercado"]);
+const PAYMENTS = new Set(["efectivo","tarjeta","transferencia"]);
+const idOK = x => typeof x === "string" && /^[A-Za-z0-9_-]{16,120}$/.test(x);
+const skuOK = x => typeof x === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(x);
+function same(a,b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const keys = Object.keys(a).sort();
+  return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b,k) && same(a[k],b[k]));
 }
-
-function normalizeMetodoPago(payload) {
-  const raw =
-    payload?.metodo_pago ??
-    payload?.metodoPago ??
-    (toBoolean(payload?.tarjeta) ? "tarjeta" : "efectivo");
-
-  const value = String(raw || "").trim().toLowerCase();
-  return value === "tarjeta" ? "tarjeta" : "efectivo";
+function secretOK(given, expected) {
+  const a=Buffer.from(given||""), b=Buffer.from(expected||"");
+  return b.length >= 12 && a.length === b.length && timingSafeEqual(a,b);
 }
-
-function normalizeClientTxnId(value) {
-  return String(value || "")
-    .trim()
-    .replace(/[^a-zA-Z0-9:_-]/g, "")
-    .slice(0, 120);
+export function validate(p) {
+  if (p.version !== 2 || !idOK(p.client_txn_id) || !TYPES.has(p.type) || !SCOPES.has(p.scope)) throw Error("Tipo, sucursal o folio inválido");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(p.fecha||"") || Number.isNaN(Date.parse(p.fecha)) || new Date(p.fecha).toISOString().slice(0,10)!==p.fecha) throw Error("Fecha inválida");
+  const q={version:2,client_txn_id:p.client_txn_id,type:p.type,scope:p.scope,fecha:p.fecha,notas:String(p.notas||"").slice(0,500)};
+  if (["venta","correccion"].includes(q.type)) {
+    if (!PAYMENTS.has(p.metodo_pago)) throw Error("Método inválido");
+    q.metodo_pago=p.metodo_pago;
+  }
+  if (["correccion","cancelacion"].includes(q.type)) {
+    if (!/^\d+$/.test(String(p.issue_ref)) || !q.notas.trim()) throw Error("Folio original y motivo obligatorios");
+    q.issue_ref=String(p.issue_ref);
+  }
+  if(q.type==="ajuste"){
+    if(!skuOK(p.sku)||!["set","delta"].includes(p.modo)||!Number.isSafeInteger(p.valor)||Math.abs(p.valor)>1e12||!q.notas.trim())throw Error("Ajuste inválido");
+    if(p.modo==="set"&&p.valor<0)throw Error("Stock inválido");
+    Object.assign(q,{sku:p.sku,modo:p.modo,valor:p.valor});
+  }else if(q.type!=="cancelacion"){
+    if(!Array.isArray(p.items)||!p.items.length||p.items.length>200)throw Error("Agrega productos");
+    q.items=p.items.map(i=>{
+      if(!i||!skuOK(i.item)||!Number.isSafeInteger(i.cantidad)||i.cantidad<=0||i.cantidad>1e12)throw Error("Producto o cantidad inválidos");
+      const it={item:i.item,cantidad:i.cantidad};
+      if(["venta","correccion"].includes(q.type)){
+        if(typeof i.precio!=="number"||!Number.isFinite(i.precio)||i.precio<0||i.precio>1e6||Math.abs(i.precio*100-Math.round(i.precio*100))>1e-6)throw Error("Precio inválido");
+        it.precio=i.precio;
+      }
+      return it;
+    });
+  }
+  if(q.type==="abasto"&&q.scope!=="normal")throw Error("El abasto parte del inventario general");
+  return q;
 }
-
-function normalizeItem(raw) {
-  const item = String(raw?.item || "").trim();
-  const cantidad = Number(raw?.cantidad);
-  const precio =
-    raw?.precio === "" || raw?.precio == null ? "" : Number(raw?.precio);
-
-  if (!item) return null;
-  if (!Number.isFinite(cantidad) || cantidad <= 0) return null;
-
-  return {
-    item,
-    cantidad: Math.trunc(cantidad),
-    precio: precio === "" || Number.isFinite(precio) ? precio : ""
-  };
-}
-
-async function findExistingIssue({ owner, repo, ghToken, marker }) {
-  if (!marker) return null;
-
-  const url = `https://api.github.com/repos/${owner}/${repo}/issues?state=all&per_page=100&sort=created&direction=desc`;
-  const resp = await fetch(url, {
-    headers: {
-      Authorization: `token ${ghToken}`,
-      Accept: "application/vnd.github+json",
-      "User-Agent": "ventas-backend-vercel"
-    }
-  });
-
-  if (!resp.ok) return null;
-
-  const issues = await resp.json().catch(() => []);
-  return (
-    issues.find(
-      (issue) =>
-        issue &&
-        !issue.pull_request &&
-        typeof issue.body === "string" &&
-        issue.body.includes(marker)
-    ) || null
-  );
-}
-
-export default async function handler(req, res) {
-  const allowedOrigins = new Set([
-    "https://oswaldocasillas.github.io",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000"
-  ]);
-
-  const origin = req.headers.origin || "";
-  if (allowedOrigins.has(origin)) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-  } else {
-    res.setHeader(
-      "Access-Control-Allow-Origin",
-      "https://oswaldocasillas.github.io"
-    );
+export default async function handler(req,res) {
+  const origin=req.headers.origin||"";
+  if(["https://oswaldocasillas.github.io","http://localhost:3000","http://127.0.0.1:3000"].includes(origin))res.setHeader("Access-Control-Allow-Origin",origin);
+  res.setHeader("Vary","Origin");
+  res.setHeader("Access-Control-Allow-Methods","POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers","Content-Type, Authorization");
+  res.setHeader("Cache-Control","no-store");
+  if(req.method==="OPTIONS")return res.status(204).end();
+  if(req.method!=="POST")return res.status(405).json({error:"Método no permitido"});
+  if(!process.env.POS_API_KEY||!process.env.GH_TOKEN)return res.status(503).json({error:"Configura POS_API_KEY y GH_TOKEN en Vercel"});
+  if(!secretOK(String(req.headers.authorization||"").replace(/^Bearer /,""),process.env.POS_API_KEY))return res.status(401).json({error:"Clave de acceso incorrecta"});
+  const owner=process.env.GH_OWNER||"OswaldoCasillas";
+  const repo=(process.env.GH_REPO||"Ventas").includes("/")?(process.env.GH_REPO||"").split("/").pop():process.env.GH_REPO||"Ventas";
+  const root="https://api.github.com/repos/"+owner+"/"+repo;
+  const headers={Authorization:"Bearer "+process.env.GH_TOKEN,Accept:"application/vnd.github+json","User-Agent":"nicecream-pos-v2","Content-Type":"application/json"};
+  async function gh(path,options={}){
+    const r=await fetch(root+path,{...options,headers});
+    if(!r.ok)throw Error("GitHub HTTP "+r.status);
+    return r.json();
   }
-
-  res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-
-  if (req.method === "OPTIONS") return res.status(200).end();
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
-
-  const payload = req.body || {};
-  const type = String(payload.type || "").trim();
-  const fecha = String(payload.fecha || "").trim();
-  const notas = String(payload.notas || "").trim();
-  const mercado = toBoolean(payload.mercado) || type === "venta-mercado";
-  const metodoPago = normalizeMetodoPago(payload);
-  const clientTxnId = normalizeClientTxnId(
-    payload.client_txn_id || payload.clientTxnId
-  );
-
-  const items = Array.isArray(payload.items)
-    ? payload.items.map(normalizeItem).filter(Boolean)
-    : [];
-
-  if (!type || !fecha || items.length === 0) {
-    return res.status(400).json({ error: "Payload inválido" });
-  }
-
-  const GH_TOKEN = process.env.GH_TOKEN;
-  let GH_OWNER = process.env.GH_OWNER || "OswaldoCasillas";
-  let GH_REPO = process.env.GH_REPO || "Ventas";
-
-  if (GH_REPO.includes("/")) {
-    const [owner, repo] = GH_REPO.split("/", 2);
-    GH_OWNER = owner || GH_OWNER;
-    GH_REPO = repo || GH_REPO;
-  }
-
-  if (!GH_TOKEN) {
-    return res.status(500).json({ error: "Falta GH_TOKEN" });
-  }
-
-  const esTarjeta = metodoPago === "tarjeta";
-
-  const titleBase =
-    type === "venta-mercado"
-      ? "Venta Mercado"
-      : type === "venta"
-      ? "Venta"
-      : type === "produccion"
-      ? "Producción"
-      : type === "abasto-mercado"
-      ? "Abasto Mercado"
-      : "Movimiento";
-
-  const title = `${titleBase}: ${items.length} items @ ${fecha}${
-    esTarjeta ? " (TARJETA)" : ""
-  }`;
-
-  const labels = [];
-  if (type === "venta" || type === "venta-mercado") labels.push("venta");
-  if (mercado || type === "venta-mercado") labels.push("venta-mercado");
-  if (type === "produccion") labels.push("produccion");
-  if (type === "abasto-mercado") labels.push("abasto-mercado");
-  if (esTarjeta) labels.push("pago-tarjeta");
-
-  const marker = clientTxnId ? `VENTAS-TXN:${clientTxnId}` : "";
-
+  let p=req.body||{};
   try {
-    const existing = await findExistingIssue({
-      owner: GH_OWNER,
-      repo: GH_REPO,
-      ghToken: GH_TOKEN,
-      marker
-    });
-
-    if (existing) {
-      return res.status(200).json({
-        ok: true,
-        deduped: true,
-        number: existing.number,
-        html_url: existing.html_url,
-        title: existing.title
-      });
+    if(p.action==="status"){
+      if(!idOK(p.client_txn_id))return res.status(400).json({error:"Folio inválido"});
+      const rr=await fetch(root+"/contents/docs/recibos/"+encodeURIComponent(p.client_txn_id)+".json?ref=main",{headers});
+      if(rr.status===404)return res.status(200).json({status:"pendiente"});
+      if(!rr.ok)throw Error("GitHub HTTP "+rr.status);
+      const content=await rr.json();
+      const receipt=JSON.parse(Buffer.from(content.content,"base64").toString("utf8"));
+      if(receipt && p.expected && !same(receipt.payload,validate(p.expected)))return res.status(409).json({error:"Este folio fue usado con datos diferentes. Revisión manual requerida."});
+      if(!receipt)return res.status(200).json({status:"pendiente"});
+      const {payload:ignored,...safe}=receipt;
+      return res.status(200).json(safe);
     }
-
-    let body = "";
-    body += `**Fecha**: ${fecha}\n`;
-    if (clientTxnId) body += `**ClientTxnId**: ${clientTxnId}\n`;
-    if (marker) body += `${marker}\n`;
-    body += `**Método de pago**: ${esTarjeta ? "tarjeta" : "efectivo"}\n`;
-    body += `**Notas**: ${notas || "Sin notas"}\n\n`;
-    body += `**Items**\n`;
-    body += `SKU | Cantidad | Precio\n`;
-    body += `--- | --- | ---\n`;
-
-    for (const it of items) {
-      body += `${it.item} | ${it.cantidad} | ${
-        it.precio === "" ? "" : it.precio
-      }\n`;
+    try{p=validate(p)}catch(e){return res.status(400).json({error:e.message});}
+    // Best-effort issue dedup; the authoritative worker deduplicates atomically
+    // by client_txn_id, even if two requests race or this lookup misses a page.
+    const issues=await gh("/issues?state=all&per_page=100&sort=created&direction=desc");
+    for(const it of issues){
+      if(it.pull_request||it.user?.login!== (process.env.POS_ISSUE_AUTHOR||"OswaldoCasillas"))continue;
+      let previous;try{previous=JSON.parse(it.body)}catch{continue}
+      if(previous?.client_txn_id!==p.client_txn_id)continue;
+      if(!same(previous,p))return res.status(409).json({error:"Folio ya usado con otros datos"});
+      return res.status(200).json({ok:true,number:it.number,status:"pendiente"});
     }
-
-    const url = `https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/issues`;
-    const gh = await fetch(url, {
-      method: "POST",
-      headers: {
-        Authorization: `token ${GH_TOKEN}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "ventas-backend-vercel",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        title,
-        body,
-        labels
-      })
-    });
-
-    const text = await gh.text();
-    if (!gh.ok) {
-      return res.status(gh.status).json({
-        error: text,
-        status: gh.status
-      });
-    }
-
-    const data = JSON.parse(text);
-    return res.status(201).json({
-      ok: true,
-      deduped: false,
-      number: data.number,
-      html_url: data.html_url,
-      title: data.title
-    });
-  } catch (error) {
-    return res.status(500).json({ error: String(error) });
+    const issue=await gh("/issues",{method:"POST",body:JSON.stringify({title:"POS v2 · "+p.type+" · "+p.scope+" · "+p.fecha,body:JSON.stringify(p,null,2)})});
+    return res.status(201).json({ok:true,number:issue.number,status:"pendiente"});
+  }catch(e){
+    console.error(e.message);
+    return res.status(503).json({error:"No se pudo verificar la operación. Conserva el mismo folio y reintenta."});
   }
 }

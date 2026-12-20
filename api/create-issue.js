@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 
-const TYPES = new Set(["venta","merma","produccion","abasto","ajuste","correccion","cancelacion","precio"]);
+const TYPES = new Set(["venta","merma","produccion","abasto","ajuste","correccion","cancelacion","precio","producto_alta","producto_estado"]);
 const SCOPES = new Set(["normal","mercado"]);
 const PAYMENTS = new Set(["efectivo","tarjeta","transferencia"]);
 const idOK = x => typeof x === "string" && /^[A-Za-z0-9_-]{16,120}$/.test(x);
@@ -27,8 +27,14 @@ export function validate(p) {
     if (!/^\d+$/.test(String(p.issue_ref)) || !q.notas.trim()) throw Error("Folio original y motivo obligatorios");
     q.issue_ref=String(p.issue_ref);
   }
-  if(q.type==="precio"){
-    const validPrice = n => typeof n==="number" && Number.isFinite(n) && n>=0 && n<=1e6 && Math.abs(n*100-Math.round(n*100))<=1e-6;
+  const validPrice = n => typeof n==="number" && Number.isFinite(n) && n>=0 && n<=1e6 && Math.abs(n*100-Math.round(n*100))<=1e-6;
+  if(q.type==="producto_alta"){
+    if(!skuOK(p.sku)||typeof p.descripcion!=="string"||!p.descripcion.trim()||p.descripcion.length>100||!validPrice(p.precio)||typeof p.control_stock!=="boolean"||!Number.isSafeInteger(p.stock)||p.stock<0||p.stock>1e12||(!p.control_stock&&p.stock!==0)||!q.notas.trim())throw Error("Producto inválido");
+    Object.assign(q,{sku:p.sku,descripcion:p.descripcion.trim(),precio:p.precio,control_stock:p.control_stock,stock:p.stock});
+  }else if(q.type==="producto_estado"){
+    if(!skuOK(p.sku)||typeof p.activo!=="boolean"||typeof p.activo_anterior!=="boolean"||!q.notas.trim())throw Error("Estado inválido");
+    Object.assign(q,{sku:p.sku,activo:p.activo,activo_anterior:p.activo_anterior});
+  }else if(q.type==="precio"){
     if(!skuOK(p.sku)||!validPrice(p.precio)||!validPrice(p.precio_anterior)||!q.notas.trim())throw Error("Cambio de precio inválido");
     Object.assign(q,{sku:p.sku,precio:p.precio,precio_anterior:p.precio_anterior});
   }else if(q.type==="ajuste"){
@@ -102,4 +108,5 @@ export default async function handler(req,res) {
     return res.status(503).json({error:"No se pudo verificar la operación. Conserva el mismo folio y reintenta."});
   }
 }
+
 

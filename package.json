@@ -1,1 +1,12 @@
-{"name":"ventas-backend","version":"2.0.0","private":true,"type":"module","scripts":{"test":"node tests/validate.mjs"}}
+{
+  "name": "ventas-backend",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node tests/validate.mjs && node sale-language.test.mjs"
+  },
+  "dependencies": {
+    "@vercel/functions": "^3.0.0"
+  }
+}

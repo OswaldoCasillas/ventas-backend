@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 
-const TYPES = new Set(["venta","merma","produccion","abasto","ajuste","correccion","cancelacion","precio","producto_alta","producto_estado"]);
+const TYPES = new Set(["venta","merma","produccion","abasto","ajuste","correccion","cancelacion","precio","producto_alta","producto_estado","cierre_mercado"]);
 const SCOPES = new Set(["normal","mercado"]);
 const PAYMENTS = new Set(["efectivo","tarjeta","transferencia"]);
 const idOK = x => typeof x === "string" && /^[A-Za-z0-9_-]{16,120}$/.test(x);
@@ -28,7 +28,18 @@ export function validate(p) {
     q.issue_ref=String(p.issue_ref);
   }
   const validPrice = n => typeof n==="number" && Number.isFinite(n) && n>=0 && n<=1e6 && Math.abs(n*100-Math.round(n*100))<=1e-6;
-  if(q.type==="producto_alta"){
+  if(q.type==="cierre_mercado"){
+    if(q.scope!=="mercado"||!q.notas.trim()||!Array.isArray(p.items)||!p.items.length||p.items.length>200)throw Error("Cierre inválido");
+    const seen=new Set(), count=n=>Number.isSafeInteger(n)&&n>=0&&n<=1e12;
+    q.items=p.items.map(i=>{
+      if(!i||!skuOK(i.item)||seen.has(i.item)||!(i.item.startsWith("PALETA-")||i.item==="PALETAS-PERRO")||i.item.includes("MINI")||![i.stock_anterior,i.stock_final,i.merma].every(count)||i.stock_final>i.stock_anterior||!Array.isArray(i.ventas)||i.ventas.length>40)throw Error("Conteo inválido");
+      seen.add(i.item);
+      let total=0;
+      const ventas=i.ventas.map(v=>{if(!v||!count(v.cantidad)||v.cantidad===0||!validPrice(v.precio)||!PAYMENTS.has(v.metodo_pago))throw Error("Desglose inválido");total+=v.cantidad;return {cantidad:v.cantidad,precio:v.precio,metodo_pago:v.metodo_pago}});
+      if(total+i.merma!==i.stock_anterior-i.stock_final)throw Error("El conteo no cuadra");
+      return {item:i.item,stock_anterior:i.stock_anterior,stock_final:i.stock_final,merma:i.merma,ventas};
+    });
+  }else if(q.type==="producto_alta"){
     if(!skuOK(p.sku)||typeof p.descripcion!=="string"||!p.descripcion.trim()||p.descripcion.length>100||!validPrice(p.precio)||typeof p.control_stock!=="boolean"||!Number.isSafeInteger(p.stock)||p.stock<0||p.stock>1e12||(!p.control_stock&&p.stock!==0)||!q.notas.trim())throw Error("Producto inválido");
     Object.assign(q,{sku:p.sku,descripcion:p.descripcion.trim(),precio:p.precio,control_stock:p.control_stock,stock:p.stock});
   }else if(q.type==="producto_estado"){
@@ -108,5 +119,6 @@ export default async function handler(req,res) {
     return res.status(503).json({error:"No se pudo verificar la operación. Conserva el mismo folio y reintenta."});
   }
 }
+
 
 

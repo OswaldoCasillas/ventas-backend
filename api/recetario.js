@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto'
-import { gunzipSync } from 'node:zlib'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 const attempts=new Map()
 export default function handler(req,res){
  const origin='https://oswaldocasillas.github.io'
@@ -20,6 +20,14 @@ export default function handler(req,res){
  return res.status(401).end()
  }
  attempts.delete(ip)
- try{return res.status(200).json(JSON.parse(gunzipSync(Buffer.from(data,'base64'))))}
+ try{
+  const seed=JSON.parse(gunzipSync(Buffer.from(data,'base64')))
+  if(process.env.NC_BOOK_V2){
+   const more=JSON.parse(brotliDecompressSync(Buffer.from(process.env.NC_BOOK_V2,'base64')))
+   seed.recipes.push(...more)
+   seed.bookVersion=2
+  }
+  return res.status(200).json(seed)
+ }
  catch{return res.status(503).end()}
 }
